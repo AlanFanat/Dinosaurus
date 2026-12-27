@@ -142,8 +142,9 @@ class Player:
                 min_index = i
                 is_bird = True
 
-        self.vision[4] = current_speed
-        self.vision[5] = self.pos_y
+        # Нормализация: все входы примерно в диапазоне 0..1
+        self.vision[4] = (current_speed - 10.0) / 30.0
+        self.vision[5] = self.pos_y / 200.0
 
         if min_index == -1:
             self.vision[0] = 0.0
@@ -152,16 +153,17 @@ class Player:
             self.vision[3] = 0.0
             self.vision[6] = 0.0
         else:
-            self.vision[0] = 1.0 / (min_dist / 10.0)
+            # чем ближе препятствие, тем ближе к 1
+            self.vision[0] = 1.0 - min(min_dist, state.width) / state.width
             if is_bird:
                 closest_bird = birds[min_index]
-                self.vision[1] = closest_bird.h
-                self.vision[2] = closest_bird.w
-                self.vision[3] = 0.0 if closest_bird.type_of_bird == 0 else closest_bird.pos_y
+                self.vision[1] = closest_bird.h / 120.0
+                self.vision[2] = closest_bird.w / 120.0
+                self.vision[3] = 0.0 if closest_bird.type_of_bird == 0 else closest_bird.pos_y / 200.0
             else:
                 closest_obs = obstacles[min_index]
-                self.vision[1] = float(closest_obs.h)
-                self.vision[2] = float(closest_obs.w)
+                self.vision[1] = closest_obs.h / 120.0
+                self.vision[2] = closest_obs.w / 120.0
                 self.vision[3] = 0.0
 
             # vision[6] is the inverse gap between the closest obstacle and the next one
@@ -188,7 +190,7 @@ class Player:
                 self.vision[6] = 0.0
             else:
                 gap = min_dist - closest_dist
-                self.vision[6] = 0.0 if gap == 0 else 1.0 / gap
+                self.vision[6] = 1.0 - min(gap, state.width) / state.width
 
     def think(self) -> None:
         """Feed vision through the brain and convert outputs into an action."""
