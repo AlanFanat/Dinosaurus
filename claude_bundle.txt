@@ -1,0 +1,1813 @@
+PROJECT DIRECTORY TREE:
+DinoGame/
+└── dino_py/
+    ├── __init__.py
+    ├── bird.py
+    ├── connection_gene.py
+    ├── connection_history.py
+    ├── genome.py
+    ├── ground.py
+    ├── main.py
+    ├── node.py
+    ├── obstacle.py
+    ├── player.py
+    ├── population.py
+    ├── species.py
+    ├── state.py
+    └── test_neat_headless.py
+
+=== dino_py/__init__.py ===
+"""Python + pygame port of the Processing DinoGame NEAT AI project."""
+
+=== dino_py/bird.py ===
+from __future__ import annotations
+
+from typing import Any
+
+from . import state
+
+
+class Bird:
+    def __init__(self, bird_type: int) -> None:
+        self.w: float = 60.0
+        self.h: float = 50.0
+        self.pos_x: float = float(state.width)
+        self.pos_y: float = 0.0
+        self.flap_count: int = 0
+        self.type_of_bird: int = bird_type
+
+        if bird_type == 0:  # flying low
+            self.pos_y = 10.0 + self.h / 2.0
+        elif bird_type == 1:  # flying middle
+            self.pos_y = 100.0
+        elif bird_type == 2:  # flying high
+            self.pos_y = 180.0
+
+    def show(self, surface: Any) -> None:
+        """Draw the animated bird sprite."""
+        self.flap_count += 1
+
+        sprite = state.bird if self.flap_count < 0 else state.bird1
+        x = self.pos_x - sprite.get_width() / 2
+        y = state.height - state.ground_height - (self.pos_y + sprite.get_height() - 20)
+        surface.blit(sprite, (int(x), int(y)))
+
+        if self.flap_count > 15:
+            self.flap_count = -15
+
+    def move(self, speed: float) -> None:
+        """Move the bird to the left."""
+        self.pos_x -= speed
+
+    def collided(
+        self,
+        player_x: float,
+        player_y: float,
+        player_width: float,
+        player_height: float,
+    ) -> bool:
+        """Return whether the bird collides with the player."""
+        player_left = player_x - player_width / 2
+        player_right = player_x + player_width / 2
+        this_left = self.pos_x - self.w / 2
+        this_right = self.pos_x + self.w / 2
+
+        if (player_left <= this_right and player_right >= this_left) or (
+            this_left <= player_right and this_right >= player_left
+        ):
+            player_up = player_y + player_height / 2
+            player_down = player_y - player_height / 2
+            this_up = self.pos_y + self.h / 2
+            this_down = self.pos_y - self.h / 2
+            if player_down <= this_up and player_up >= this_down:
+                return True
+        return False
+
+=== dino_py/connection_gene.py ===
+from __future__ import annotations
+
+import random
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .node import Node
+
+
+class ConnectionGene:
+    """A connection between 2 nodes."""
+
+    def __init__(self, from_node: Node, to_node: Node, w: float, inno: int) -> None:
+        self.from_node: Node = from_node
+        self.to_node: Node = to_node
+        self.weight: float = w
+        self.enabled: bool = True
+        self.innovation_no: int = inno
+
+    def mutate_weight(self) -> None:
+        """Mutate the connection weight."""
+        rand2 = random.random()
+        if rand2 < 0.1:  # 10% of the time completely change the weight
+            self.weight = random.uniform(-1.0, 1.0)
+        else:  # otherwise slightly change it
+            self.weight += random.gauss(0.0, 1.0) / 50.0
+            # keep weight between bounds
+            if self.weight > 1.0:
+                self.weight = 1.0
+            if self.weight < -1.0:
+                self.weight = -1.0
+
+    def clone(self, from_node: Node, to_node: Node) -> ConnectionGene:
+        """Return a copy of this ConnectionGene."""
+        cloned = ConnectionGene(from_node, to_node, self.weight, self.innovation_no)
+        cloned.enabled = self.enabled
+        return cloned
+
+=== dino_py/connection_history.py ===
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .genome import Genome
+    from .node import Node
+
+
+class ConnectionHistory:
+    def __init__(
+        self,
+        from_node: int,
+        to_node: int,
+        inno: int,
+        innovation_nos: list[int],
+    ) -> None:
+        self.from_node: int = from_node
+        self.to_node: int = to_node
+        self.innovation_number: int = inno
+        # Shallow copy matching Java's (ArrayList)innovationNos.clone()
+        self.innovation_numbers: list[int] = innovation_nos.copy()
+
+    def matches(self, genome: Genome, from_node: Node, to_node: Node) -> bool:
+        """Return whether the genome matches the original genome and connection nodes."""
+        if len(genome.genes) == len(self.innovation_numbers):
+            if from_node.number == self.from_node and to_node.number == self.to_node:
+                for gene in genome.genes:
+                    if gene.innovation_no not in self.innovation_numbers:
+                        return False
+                return True
+        return False
+
+=== dino_py/genome.py ===
+from __future__ import annotations
+
+import math
+import random
+from typing import Any
+
+from . import state
+from .connection_gene import ConnectionGene
+from .connection_history import ConnectionHistory
+from .node import Node, Vec2
+
+
+class Genome:
+    def __init__(self, inputs: int, outputs: int, crossover: bool = False) -> None:
+        self.genes: list[ConnectionGene] = []
+        self.nodes: list[Node] = []
+        self.inputs: int = inputs
+        self.outputs: int = outputs
+        self.layers: int = 2
+        self.next_node: int = 0
+        self.bias_node: int = 0
+        self.network: list[Node] = []
+
+        # Mirrors overloaded constructor Genome(int in, int out, boolean crossover)
+        if crossover:
+            return
+
+        # create input nodes
+        for i in range(self.inputs):
+            self.nodes.append(Node(i))
+            self.next_node += 1
+            self.nodes[i].layer = 0
+
+        # create output nodes
+        for i in range(self.outputs):
+            self.nodes.append(Node(i + self.inputs))
+            self.nodes[i + self.inputs].layer = 1
+            self.next_node += 1
+
+        # bias node
+        self.nodes.append(Node(self.next_node))
+        self.bias_node = self.next_node
+        self.next_node += 1
+        self.nodes[self.bias_node].layer = 0
+
+    def get_node(self, node_number: int) -> Node | None:
+        """Return the node with a matching number."""
+        for node in self.nodes:
+            if node.number == node_number:
+                return node
+        return None
+
+    def connect_nodes(self) -> None:
+        """Add outgoing connections to each node for feedforward traversal."""
+        for node in self.nodes:
+            node.output_connections.clear()
+
+        for gene in self.genes:
+            gene.from_node.output_connections.append(gene)
+
+    def feed_forward(self, input_values: list[float]) -> list[float]:
+        """Feed input values into the NN and return output array."""
+        for i in range(self.inputs):
+            self.nodes[i].output_value = input_values[i]
+        self.nodes[self.bias_node].output_value = 1.0  # output of bias is 1
+
+        for node in self.network:
+            node.engage()
+
+        outs = [self.nodes[self.inputs + i].output_value for i in range(self.outputs)]
+
+        for node in self.nodes:  # reset all the nodes for the next feed forward
+            node.input_sum = 0.0
+
+        return outs
+
+    def generate_network(self) -> None:
+        """Set up the NN as a list of nodes in layer order."""
+        self.connect_nodes()
+        self.network = []
+
+        for l in range(self.layers):
+            for node in self.nodes:
+                if node.layer == l:
+                    self.network.append(node)
+
+    def add_node(self, innovation_history: list[ConnectionHistory]) -> None:
+        """Mutate the NN by splitting a random connection with a new node."""
+        if len(self.genes) == 0:
+            self.add_connection(innovation_history)
+            return
+
+        random_connection = math.floor(random.random() * len(self.genes))
+
+        while (
+            self.genes[random_connection].from_node is self.nodes[self.bias_node]
+            and len(self.genes) != 1
+        ):  # don't disconnect bias
+            random_connection = math.floor(random.random() * len(self.genes))
+
+        old_gene = self.genes[random_connection]
+        old_gene.enabled = False
+
+        new_node_no = self.next_node
+        self.nodes.append(Node(new_node_no))
+        self.next_node += 1
+        new_node = self.get_node(new_node_no)
+        assert new_node is not None
+
+        # add a new connection to the new node with a weight of 1
+        connection_innovation_number = self.get_innovation_number(
+            innovation_history, old_gene.from_node, new_node
+        )
+        self.genes.append(
+            ConnectionGene(old_gene.from_node, new_node, 1.0, connection_innovation_number)
+        )
+
+        # add a new connection from the new node with the same weight as the disabled connection
+        connection_innovation_number = self.get_innovation_number(
+            innovation_history, new_node, old_gene.to_node
+        )
+        self.genes.append(
+            ConnectionGene(
+                new_node, old_gene.to_node, old_gene.weight, connection_innovation_number
+            )
+        )
+        new_node.layer = old_gene.from_node.layer + 1
+
+        # connect the bias to the new node with a weight of 0
+        connection_innovation_number = self.get_innovation_number(
+            innovation_history, self.nodes[self.bias_node], new_node
+        )
+        self.genes.append(
+            ConnectionGene(
+                self.nodes[self.bias_node], new_node, 0.0, connection_innovation_number
+            )
+        )
+
+        # if the new node's layer equals the output node's layer, shift layers >= new_node.layer up
+        if new_node.layer == old_gene.to_node.layer:
+            for i in range(len(self.nodes) - 1):  # don't include this newest node
+                if self.nodes[i].layer >= new_node.layer:
+                    self.nodes[i].layer += 1
+            self.layers += 1
+
+        self.connect_nodes()
+
+    def add_connection(self, innovation_history: list[ConnectionHistory]) -> None:
+        """Add a connection between 2 nodes which aren't currently connected."""
+        if self.fully_connected():
+            print("connection failed")
+            return
+
+        random_node1 = math.floor(random.random() * len(self.nodes))
+        random_node2 = math.floor(random.random() * len(self.nodes))
+        while self.random_connection_nodes_are_invalid(random_node1, random_node2):
+            random_node1 = math.floor(random.random() * len(self.nodes))
+            random_node2 = math.floor(random.random() * len(self.nodes))
+
+        if self.nodes[random_node1].layer > self.nodes[random_node2].layer:
+            random_node1, random_node2 = random_node2, random_node1
+
+        connection_innovation_number = self.get_innovation_number(
+            innovation_history, self.nodes[random_node1], self.nodes[random_node2]
+        )
+
+        self.genes.append(
+            ConnectionGene(
+                self.nodes[random_node1],
+                self.nodes[random_node2],
+                random.uniform(-1.0, 1.0),
+                connection_innovation_number,
+            )
+        )
+        self.connect_nodes()
+
+    def random_connection_nodes_are_invalid(self, r1: int, r2: int) -> bool:
+        """Check whether two node indices cannot form a new connection."""
+        if self.nodes[r1].layer == self.nodes[r2].layer:
+            return True
+        if self.nodes[r1].is_connected_to(self.nodes[r2]):
+            return True
+        return False
+
+    def get_innovation_number(
+        self,
+        innovation_history: list[ConnectionHistory],
+        from_node: Node,
+        to_node: Node,
+    ) -> int:
+        """Return existing innovation number for a matching mutation, or assign a new one."""
+        is_new = True
+        connection_innovation_number = state.next_connection_no
+
+        for hist in innovation_history:
+            if hist.matches(self, from_node, to_node):
+                is_new = False
+                connection_innovation_number = hist.innovation_number
+                break
+
+        if is_new:
+            inno_numbers = [gene.innovation_no for gene in self.genes]
+            innovation_history.append(
+                ConnectionHistory(
+                    from_node.number,
+                    to_node.number,
+                    connection_innovation_number,
+                    inno_numbers,
+                )
+            )
+            state.next_connection_no += 1
+
+        return connection_innovation_number
+
+    def fully_connected(self) -> bool:
+        """Return whether the network is fully connected."""
+        max_connections = 0
+        nodes_in_layers = [0] * self.layers
+
+        for node in self.nodes:
+            nodes_in_layers[node.layer] += 1
+
+        for i in range(self.layers - 1):
+            nodes_in_front = 0
+            for j in range(i + 1, self.layers):
+                nodes_in_front += nodes_in_layers[j]
+            max_connections += nodes_in_layers[i] * nodes_in_front
+
+        return max_connections == len(self.genes)
+
+    def mutate(self, innovation_history: list[ConnectionHistory]) -> None:
+        """Mutate the genome weights, connections, and nodes."""
+        if len(self.genes) == 0:
+            self.add_connection(innovation_history)
+
+        rand1 = random.random()
+        if rand1 < 0.8:  # 80% of the time mutate weights
+            for gene in self.genes:
+                gene.mutate_weight()
+
+        # Note: original code checks < 0.08 (comment says 5%)
+        rand2 = random.random()
+        if rand2 < 0.08:
+            self.add_connection(innovation_history)
+
+        # Note: original code checks < 0.02 (comment says 1%)
+        rand3 = random.random()
+        if rand3 < 0.02:
+            self.add_node(innovation_history)
+
+    def crossover(self, parent2: Genome) -> Genome:
+        """Called when this Genome is fitter than parent2."""
+        child = Genome(self.inputs, self.outputs, crossover=True)
+        child.genes.clear()
+        child.nodes.clear()
+        child.layers = self.layers
+        child.next_node = self.next_node
+        child.bias_node = self.bias_node
+
+        child_genes: list[ConnectionGene] = []
+        is_enabled: list[bool] = []
+
+        for gene in self.genes:
+            set_enabled = True
+            parent2_gene_idx = self.matching_gene(parent2, gene.innovation_no)
+            if parent2_gene_idx != -1:
+                parent2_gene = parent2.genes[parent2_gene_idx]
+                if not gene.enabled or not parent2_gene.enabled:
+                    if random.random() < 0.75:  # 75% chance to disable child's gene
+                        set_enabled = False
+                if random.random() < 0.5:
+                    child_genes.append(gene)
+                else:
+                    child_genes.append(parent2_gene)
+            else:  # disjoint or excess gene
+                child_genes.append(gene)
+                set_enabled = gene.enabled
+            is_enabled.append(set_enabled)
+
+        for node in self.nodes:
+            child.nodes.append(node.clone())
+
+        for i, cgene in enumerate(child_genes):
+            from_node = child.get_node(cgene.from_node.number)
+            to_node = child.get_node(cgene.to_node.number)
+            assert from_node is not None and to_node is not None
+            cloned_gene = cgene.clone(from_node, to_node)
+            cloned_gene.enabled = is_enabled[i]
+            child.genes.append(cloned_gene)
+
+        child.connect_nodes()
+        return child
+
+    def matching_gene(self, parent2: Genome, innovation_number: int) -> int:
+        """Return index of gene matching innovation_number in parent2, or -1."""
+        for i, gene in enumerate(parent2.genes):
+            if gene.innovation_no == innovation_number:
+                return i
+        return -1
+
+    def print_genome(self) -> None:
+        """Print info about the genome to the console."""
+        print("Print genome  layers:", self.layers)
+        print("bias node:", self.bias_node)
+        print("nodes")
+        print(",".join(str(node.number) for node in self.nodes) + ",")
+        print("Genes")
+        for gene in self.genes:
+            print(
+                f"gene {gene.innovation_no}",
+                f"From node {gene.from_node.number}",
+                f"To node {gene.to_node.number}",
+                f"is enabled {gene.enabled}",
+                f"from layer {gene.from_node.layer}",
+                f"to layer {gene.to_node.layer}",
+                f"weight: {gene.weight}",
+            )
+        print()
+
+    def clone(self) -> Genome:
+        """Return a deep-enough copy of this genome with re-linked node references."""
+        cloned = Genome(self.inputs, self.outputs, crossover=True)
+
+        for node in self.nodes:
+            cloned.nodes.append(node.clone())
+
+        for gene in self.genes:
+            from_node = cloned.get_node(gene.from_node.number)
+            to_node = cloned.get_node(gene.to_node.number)
+            assert from_node is not None and to_node is not None
+            cloned.genes.append(gene.clone(from_node, to_node))
+
+        cloned.layers = self.layers
+        cloned.next_node = self.next_node
+        cloned.bias_node = self.bias_node
+        cloned.connect_nodes()
+        return cloned
+
+    def draw_genome(
+        self,
+        surface: Any,
+        start_x: int,
+        start_y: int,
+        w: int,
+        h: int,
+        font: Any = None,
+    ) -> None:
+        """Draw the genome network on a pygame surface."""
+        import pygame
+
+        all_nodes: list[list[Node]] = []
+        node_poses: list[Vec2] = []
+        node_numbers: list[int] = []
+
+        for i in range(self.layers):
+            layer_nodes = [node for node in self.nodes if node.layer == i]
+            all_nodes.append(layer_nodes)
+
+        denom = float(self.layers - 1) if self.layers > 1 else 1.0
+        for i in range(self.layers):
+            x = start_x + (float(i) * w) / denom
+            layer_size = len(all_nodes[i])
+            for j, node in enumerate(all_nodes[i]):
+                y = start_y + ((float(j) + 1.0) * h) / (float(layer_size) + 1.0)
+                node_poses.append(Vec2(x, y))
+                node_numbers.append(node.number)
+
+        # draw connections (matches Genome.pde where final color is based on weight sign)
+        for gene in self.genes:
+            from_pos = node_poses[node_numbers.index(gene.from_node.number)]
+            to_pos = node_poses[node_numbers.index(gene.to_node.number)]
+            color = (255, 0, 0) if gene.weight > 0 else (0, 0, 255)
+            line_width = max(1, round(abs(gene.weight) * 5.0))
+            pygame.draw.line(
+                surface,
+                color,
+                (int(from_pos.x), int(from_pos.y)),
+                (int(to_pos.x), int(to_pos.y)),
+                line_width,
+            )
+
+        # draw nodes on top of connections
+        for pos, num in zip(node_poses, node_numbers):
+            cx, cy = int(pos.x), int(pos.y)
+            pygame.draw.circle(surface, (255, 255, 255), (cx, cy), 10)
+            pygame.draw.circle(surface, (0, 0, 0), (cx, cy), 10, 1)
+            if font is not None:
+                label = font.render(str(num), True, (0, 0, 0))
+                rect = label.get_rect(center=(cx, cy))
+                surface.blit(label, rect)
+
+=== dino_py/ground.py ===
+from __future__ import annotations
+
+import math
+import random
+from typing import Any
+
+from . import state
+
+
+class Ground:
+    """Decorative dots/dashes scrolling along the ground."""
+
+    def __init__(self) -> None:
+        self.pos_x: float = float(state.width)
+        self.pos_y: float = float(
+            state.height
+            - math.floor(random.uniform(state.ground_height - 20, state.ground_height + 30))
+        )
+        self.w: int = math.floor(random.uniform(1, 10))
+
+    def show(self, surface: Any) -> None:
+        import pygame
+
+        pygame.draw.line(
+            surface,
+            (0, 0, 0),
+            (int(self.pos_x), int(self.pos_y)),
+            (int(self.pos_x + self.w), int(self.pos_y)),
+            3,
+        )
+
+    def move(self, speed: float) -> None:
+        self.pos_x -= speed
+
+=== dino_py/main.py ===
+from __future__ import annotations
+
+import math
+import random
+import sys
+from pathlib import Path
+from typing import Any
+
+# Support running both as `python dino_py/main.py` and `python -m dino_py.main`
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import pygame
+
+from dino_py import state
+from dino_py.bird import Bird
+from dino_py.ground import Ground
+from dino_py.obstacle import Obstacle
+from dino_py.population import Population
+
+WINDOW_WIDTH = 1400
+WINDOW_HEIGHT = 720
+POPULATION_SIZE = 500
+
+
+def load_sprites() -> None:
+    """Load the 10 sprites referenced by DinoGame.pde from ../data/."""
+    data_dir = state.DATA_DIR
+
+    def _load(filename: str) -> pygame.Surface:
+        path = data_dir / filename
+        surface = pygame.image.load(str(path))
+        return surface.convert_alpha()
+
+    state.dino_run1 = _load("dinorun0000.png")
+    state.dino_run2 = _load("dinorun0001.png")
+    state.dino_jump = _load("dinoJump0000.png")
+    state.dino_duck = _load("dinoduck0000.png")
+    state.dino_duck1 = _load("dinoduck0001.png")
+
+    state.small_cactus = _load("cactusSmall0000.png")
+    state.big_cactus = _load("cactusBig0000.png")
+    state.many_small_cactus = _load("cactusSmallMany0000.png")
+    state.bird = _load("berd.png")
+    state.bird1 = _load("berd2.png")
+
+
+def reset_obstacles() -> None:
+    """Reset all obstacles and world state after a generation dies."""
+    state.random_addition_history = []
+    state.obstacle_history = []
+    state.obstacles = []
+    state.birds = []
+    state.obstacle_timer = 0
+    state.random_addition = 0
+    state.ground_counter = 0
+    state.speed = 10.0
+
+
+def add_obstacle() -> None:
+    assert state.pop is not None
+    lifespan = state.pop.population_life
+    if lifespan > 1000 and random.random() < 0.15:  # 15% of the time add a bird
+        temp_int = math.floor(random.random() * 3)
+        state.birds.append(Bird(temp_int))
+    else:  # otherwise add a cactus
+        temp_int = math.floor(random.random() * 3)
+        state.obstacles.append(Obstacle(temp_int))
+        temp_int += 3
+
+    state.obstacle_history.append(temp_int)
+    state.random_addition = math.floor(random.random() * 50)
+    state.random_addition_history.append(state.random_addition)
+    state.obstacle_timer = 0
+
+
+def move_obstacles() -> None:
+    for obs in state.obstacles:
+        obs.move(state.speed)
+    state.obstacles = [obs for obs in state.obstacles if obs.pos_x >= -state.player_xpos]
+
+    for bird in state.birds:
+        bird.move(state.speed)
+    state.birds = [bird for bird in state.birds if bird.pos_x >= -state.player_xpos]
+
+    for ground in state.grounds:
+        ground.move(state.speed)
+    state.grounds = [ground for ground in state.grounds if ground.pos_x >= -state.player_xpos]
+
+
+def show_obstacles(surface: pygame.Surface) -> None:
+    for ground in state.grounds:
+        ground.show(surface)
+    for obs in state.obstacles:
+        obs.show(surface)
+    for bird in state.birds:
+        bird.show(surface)
+
+
+def update_obstacles(surface: pygame.Surface) -> None:
+    state.obstacle_timer += 1
+    state.speed += 0.002
+    if state.obstacle_timer > state.minimum_time_between_obstacles + state.random_addition:
+        add_obstacle()
+    state.ground_counter += 1
+    if state.ground_counter > 10:  # every 10 frames add a ground bit
+        state.ground_counter = 0
+        state.grounds.append(Ground())
+
+    move_obstacles()
+    if not state.show_nothing:
+        show_obstacles(surface)
+
+
+def draw_brain(surface: pygame.Surface, node_font: pygame.font.Font) -> None:
+    """Show the brain of the currently displayed genome."""
+    assert state.pop is not None
+    start_x = 600
+    start_y = 10
+    w = 600
+    h = 400
+    if state.show_best_each_gen and state.gen_player_temp is not None:
+        state.gen_player_temp.brain.draw_genome(
+            surface, start_x, start_y, w, h, font=node_font
+        )
+    else:
+        for player in state.pop.pop:
+            if not player.dead:
+                player.brain.draw_genome(surface, start_x, start_y, w, h, font=node_font)
+                break
+
+
+def write_info(
+    surface: pygame.Surface,
+    large_font: pygame.font.Font,
+    small_font: pygame.font.Font,
+) -> None:
+    """Render score, generation, and neural network input/output labels."""
+    assert state.pop is not None
+    text_color = (200, 200, 200)
+
+    if state.show_best_each_gen and state.gen_player_temp is not None:
+        score_text = f"Score: {state.gen_player_temp.score}"
+        gen_text = f"Gen: {state.gen_player_temp.gen + 1}"
+    else:
+        score_text = f"Score: {math.floor(state.pop.population_life / 3.0)}"
+        gen_text = f"Gen: {state.pop.gen + 1}"
+
+    score_surf = large_font.render(score_text, True, text_color)
+    score_rect = score_surf.get_rect(bottomleft=(30, state.height - 30))
+    surface.blit(score_surf, score_rect)
+
+    gen_surf = large_font.render(gen_text, True, text_color)
+    gen_rect = gen_surf.get_rect(bottomright=(state.width - 40, state.height - 30))
+    surface.blit(gen_surf, gen_rect)
+
+    input_labels = [
+        "Distance to next obstacle",
+        "Height of obstacle",
+        "Width of obstacle",
+        "Bird height",
+        "Speed",
+        "Players Y position",
+        "Gap between obstacles",
+        "Bias",
+    ]
+    x = 580
+    for idx, label in enumerate(input_labels, start=1):
+        y = 18 + idx * 44.44444
+        surf = small_font.render(label, True, text_color)
+        rect = surf.get_rect(bottomright=(x, int(y)))
+        surface.blit(surf, rect)
+
+    output_labels = [
+        ("Small Jump", 118),
+        ("Big Jump", 218),
+        ("Duck", 318),
+    ]
+    for label, y in output_labels:
+        surf = small_font.render(label, True, text_color)
+        rect = surf.get_rect(bottomleft=(1220, y))
+        surface.blit(surf, rect)
+
+
+def draw_to_screen(
+    surface: pygame.Surface,
+    large_font: pygame.font.Font,
+    small_font: pygame.font.Font,
+    node_font: pygame.font.Font,
+) -> None:
+    if not state.show_nothing:
+        surface.fill((250, 250, 250))
+        ground_y = state.height - state.ground_height - 30
+        pygame.draw.line(surface, (0, 0, 0), (0, ground_y), (state.width, ground_y), 2)
+        draw_brain(surface, node_font)
+        write_info(surface, large_font, small_font)
+
+
+def handle_key_event(event: Any) -> None:
+    assert state.pop is not None
+    if event.unicode == "+":
+        state.frame_speed += 10
+        print(state.frame_speed)
+    elif event.unicode == "-":
+        if state.frame_speed > 10:
+            state.frame_speed -= 10
+            print(state.frame_speed)
+    elif event.key == pygame.K_g:
+        if state.pop.gen_players:
+            state.show_best_each_gen = not state.show_best_each_gen
+            state.up_to_gen = 0
+            state.gen_player_temp = state.pop.gen_players[state.up_to_gen].clone_for_replay()
+        else:
+            print("No generation champions recorded yet.")
+    elif event.key == pygame.K_n:
+        state.show_nothing = not state.show_nothing
+    elif event.key == pygame.K_RIGHT:
+        if state.show_best_each_gen:
+            state.up_to_gen += 1
+            if state.up_to_gen >= len(state.pop.gen_players):
+                state.show_best_each_gen = False
+            else:
+                state.gen_player_temp = state.pop.gen_players[state.up_to_gen].clone_for_replay()
+
+
+def run(max_frames: int | None = None) -> None:
+    """Initialize pygame and run the DinoGame NEAT loop."""
+    pygame.init()
+    state.width = WINDOW_WIDTH
+    state.height = WINDOW_HEIGHT
+    screen = pygame.display.set_mode((state.width, state.height))
+    pygame.display.set_caption("Dino Game AI (NEAT)")
+
+    clock = pygame.time.Clock()
+    large_font = pygame.font.SysFont(None, 44)
+    small_font = pygame.font.SysFont(None, 24)
+    node_font = pygame.font.SysFont(None, 14)
+
+    load_sprites()
+    reset_obstacles()
+    state.grounds = []
+    state.next_connection_no = 1000
+    state.pop = Population(POPULATION_SIZE)
+
+    running = True
+    frames = 0
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                handle_key_event(event)
+
+        draw_to_screen(screen, large_font, small_font, node_font)
+
+        if state.show_best_each_gen and state.gen_player_temp is not None:
+            if not state.gen_player_temp.dead:
+                state.gen_player_temp.update_local_obstacles(
+                    None if state.show_nothing else screen
+                )
+                state.gen_player_temp.look()
+                state.gen_player_temp.think()
+                state.gen_player_temp.update()
+                if not state.show_nothing:
+                    state.gen_player_temp.show(screen)
+            else:
+                state.up_to_gen += 1
+                if state.up_to_gen >= len(state.pop.gen_players):
+                    state.up_to_gen = 0
+                    state.show_best_each_gen = False
+                else:
+                    state.gen_player_temp = state.pop.gen_players[
+                        state.up_to_gen
+                    ].clone_for_replay()
+        else:
+            if not state.pop.done():
+                update_obstacles(screen)
+                state.pop.update_alive(screen)
+            else:
+                state.pop.natural_selection()
+                reset_obstacles()
+
+        if not state.show_nothing:
+            pygame.display.flip()
+
+        clock.tick(state.frame_speed)
+        frames += 1
+        if max_frames is not None and frames >= max_frames:
+            running = False
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    run()
+
+=== dino_py/node.py ===
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .connection_gene import ConnectionGene
+
+
+@dataclass
+class Vec2:
+    """Lightweight replacement for Processing's PVector."""
+
+    x: float = 0.0
+    y: float = 0.0
+
+
+class Node:
+    def __init__(self, no: int) -> None:
+        self.number: int = no
+        self.input_sum: float = 0.0  # current sum i.e. before activation
+        self.output_value: float = 0.0  # after activation function is applied
+        self.output_connections: list[ConnectionGene] = []
+        self.layer: int = 0
+        self.draw_pos: Vec2 = Vec2()
+
+    def engage(self) -> None:
+        """Send this node's output to the inputs of the nodes it is connected to."""
+        if self.layer != 0:  # no sigmoid for the inputs and bias
+            self.output_value = self.sigmoid(self.input_sum)
+
+        for conn in self.output_connections:
+            if conn.enabled:
+                conn.to_node.input_sum += conn.weight * self.output_value
+
+    def step_function(self, x: float) -> float:
+        """Not used."""
+        if x < 0:
+            return 0.0
+        return 1.0
+
+    def sigmoid(self, x: float) -> float:
+        """Sigmoid activation function: 1 / (1 + e^(-4.9 * x))."""
+        z = -4.9 * x
+        if z > 709.0:
+            # Avoid OverflowError; matches Java float 1 / (1 + Infinity) == 0.0
+            return 0.0
+        return 1.0 / (1.0 + math.exp(z))
+
+    def is_connected_to(self, node: Node) -> bool:
+        """Return whether this node is connected to the parameter node."""
+        if node.layer == self.layer:  # nodes in the same layer cannot be connected
+            return False
+
+        if node.layer < self.layer:
+            for conn in node.output_connections:
+                if conn.to_node is self:
+                    return True
+        else:
+            for conn in self.output_connections:
+                if conn.to_node is node:
+                    return True
+
+        return False
+
+    def clone(self) -> Node:
+        """Return a copy of this node."""
+        cloned = Node(self.number)
+        cloned.layer = self.layer
+        return cloned
+
+=== dino_py/obstacle.py ===
+from __future__ import annotations
+
+from typing import Any
+
+from . import state
+
+
+class Obstacle:
+    def __init__(self, t: int) -> None:
+        self.pos_x: float = float(state.width)
+        self.type: int = t
+        if self.type == 0:  # small cactus
+            self.w: int = 40
+            self.h: int = 80
+        elif self.type == 1:  # big cactus
+            self.w = 60
+            self.h = 120
+        elif self.type == 2:  # small cacti
+            self.w = 120
+            self.h = 80
+        else:
+            self.w = 40
+            self.h = 80
+
+    def show(self, surface: Any) -> None:
+        """Draw the cactus sprite."""
+        if self.type == 0:
+            sprite = state.small_cactus
+        elif self.type == 1:
+            sprite = state.big_cactus
+        elif self.type == 2:
+            sprite = state.many_small_cactus
+        else:
+            return
+
+        x = self.pos_x - sprite.get_width() / 2
+        y = state.height - state.ground_height - sprite.get_height()
+        surface.blit(sprite, (int(x), int(y)))
+
+    def move(self, speed: float) -> None:
+        """Move the obstacle to the left."""
+        self.pos_x -= speed
+
+    def collided(
+        self,
+        player_x: float,
+        player_y: float,
+        player_width: float,
+        player_height: float,
+    ) -> bool:
+        """Return whether the player collides with this obstacle."""
+        player_left = player_x - player_width / 2
+        player_right = player_x + player_width / 2
+        this_left = self.pos_x - self.w / 2
+        this_right = self.pos_x + self.w / 2
+
+        if (player_left <= this_right and player_right >= this_left) or (
+            this_left <= player_right and this_right >= player_left
+        ):
+            player_down = player_y - player_height / 2
+            this_up = self.h
+            if player_down <= this_up:
+                return True
+        return False
+
+=== dino_py/player.py ===
+from __future__ import annotations
+
+from typing import Any
+
+from . import state
+from .bird import Bird
+from .genome import Genome
+from .ground import Ground
+from .obstacle import Obstacle
+
+
+class Player:
+    def __init__(self) -> None:
+        self.fitness: float = 0.0
+        self.replay: bool = False
+
+        self.unadjusted_fitness: float = 0.0
+        self.lifespan: int = 0
+        self.best_score: int = 0
+        self.dead: bool = False
+        self.score: int = 0
+        self.gen: int = 0
+
+        self.genome_inputs: int = 7
+        self.genome_outputs: int = 3
+        self.brain: Genome = Genome(self.genome_inputs, self.genome_outputs)
+
+        self.vision: list[float] = [0.0] * self.genome_inputs
+        self.decision: list[float] = [0.0] * self.genome_outputs
+
+        self.pos_y: float = 0.0
+        self.vel_y: float = 0.0
+        self.gravity: float = 1.2
+        self.run_count: int = -5
+        self.size: int = 20
+
+        self.replay_obstacles: list[Obstacle] = []
+        self.replay_birds: list[Bird] = []
+        self.local_obstacle_history: list[int] = []
+        self.local_random_addition_history: list[int] = []
+        self.history_counter: int = 0
+        self.local_obstacle_timer: int = 0
+        self.local_speed: float = 10.0
+        self.local_random_addition: int = 0
+
+        self.duck: bool = False
+
+    def show(self, surface: Any) -> None:
+        """Draw the dino sprite according to its current animation state."""
+        if self.duck and self.pos_y == 0:
+            sprite = state.dino_duck if self.run_count < 0 else state.dino_duck1
+        elif self.pos_y == 0:
+            sprite = state.dino_run1 if self.run_count < 0 else state.dino_run2
+        else:
+            sprite = state.dino_jump
+
+        x = state.player_xpos - sprite.get_width() / 2
+        y = state.height - state.ground_height - (self.pos_y + sprite.get_height())
+        surface.blit(sprite, (int(x), int(y)))
+
+        self.run_count += 1
+        if self.run_count > 5:
+            self.run_count = -5
+
+    def increment_counters(self) -> None:
+        self.lifespan += 1
+        if self.lifespan % 3 == 0:
+            self.score += 1
+
+    def move(self) -> None:
+        """Update vertical physics and check collisions."""
+        self.pos_y += self.vel_y
+        if self.pos_y > 0:
+            self.vel_y -= self.gravity
+        else:
+            self.vel_y = 0.0
+            self.pos_y = 0.0
+
+        run_w = state.dino_run1.get_width()
+        run_h = state.dino_run1.get_height()
+        duck_w = state.dino_duck.get_width()
+        duck_h = state.dino_duck.get_height()
+
+        obstacles = self.replay_obstacles if self.replay else state.obstacles
+        birds = self.replay_birds if self.replay else state.birds
+
+        for obs in obstacles:
+            if obs.collided(state.player_xpos, self.pos_y + run_h / 2, run_w * 0.5, run_h):
+                self.dead = True
+
+        for bird in birds:
+            if self.duck and self.pos_y == 0:
+                if bird.collided(
+                    state.player_xpos, self.pos_y + duck_h / 2, duck_w * 0.8, duck_h
+                ):
+                    self.dead = True
+            else:
+                if bird.collided(
+                    state.player_xpos, self.pos_y + run_h / 2, run_w * 0.5, run_h
+                ):
+                    self.dead = True
+
+    def jump(self, big_jump: bool) -> None:
+        if self.pos_y == 0:
+            if big_jump:
+                self.gravity = 1.0
+                self.vel_y = 20.0
+            else:
+                self.gravity = 1.2
+                self.vel_y = 16.0
+
+    def ducking(self, is_ducking: bool) -> None:
+        if self.pos_y != 0 and is_ducking:
+            self.gravity = 3.0
+        self.duck = is_ducking
+
+    def update(self) -> None:
+        self.increment_counters()
+        self.move()
+
+    def look(self) -> None:
+        """Compute the 7 input features for the neural network."""
+        obstacles = self.replay_obstacles if self.replay else state.obstacles
+        birds = self.replay_birds if self.replay else state.birds
+        current_speed = self.local_speed if self.replay else state.speed
+        dino_left = state.player_xpos - state.dino_run1.get_width() / 2
+
+        min_dist = 10000.0
+        min_index = -1
+        is_bird = False
+
+        for i, obs in enumerate(obstacles):
+            dist = obs.pos_x + obs.w / 2 - dino_left
+            if 0 < dist < min_dist:
+                min_dist = dist
+                min_index = i
+
+        for i, bird in enumerate(birds):
+            dist = bird.pos_x + bird.w / 2 - dino_left
+            if 0 < dist < min_dist:
+                min_dist = dist
+                min_index = i
+                is_bird = True
+
+        self.vision[4] = current_speed
+        self.vision[5] = self.pos_y
+
+        if min_index == -1:
+            self.vision[0] = 0.0
+            self.vision[1] = 0.0
+            self.vision[2] = 0.0
+            self.vision[3] = 0.0
+            self.vision[6] = 0.0
+        else:
+            self.vision[0] = 1.0 / (min_dist / 10.0)
+            if is_bird:
+                closest_bird = birds[min_index]
+                self.vision[1] = closest_bird.h
+                self.vision[2] = closest_bird.w
+                self.vision[3] = 0.0 if closest_bird.type_of_bird == 0 else closest_bird.pos_y
+            else:
+                closest_obs = obstacles[min_index]
+                self.vision[1] = float(closest_obs.h)
+                self.vision[2] = float(closest_obs.w)
+                self.vision[3] = 0.0
+
+            # vision[6] is the inverse gap between the closest obstacle and the next one
+            best_index = min_index
+            closest_dist = min_dist
+            min_dist = 10000.0
+            min_index = -1
+
+            for i, obs in enumerate(obstacles):
+                if is_bird or i != best_index:
+                    dist = obs.pos_x + obs.w / 2 - dino_left
+                    if 0 < dist < min_dist:
+                        min_dist = dist
+                        min_index = i
+
+            for i, bird in enumerate(birds):
+                if (not is_bird) or i != best_index:
+                    dist = bird.pos_x + bird.w / 2 - dino_left
+                    if 0 < dist < min_dist:
+                        min_dist = dist
+                        min_index = i
+
+            if min_index == -1:
+                self.vision[6] = 0.0
+            else:
+                gap = min_dist - closest_dist
+                self.vision[6] = 0.0 if gap == 0 else 1.0 / gap
+
+    def think(self) -> None:
+        """Feed vision through the brain and convert outputs into an action."""
+        max_val = 0.0
+        max_index = 0
+        self.decision = self.brain.feed_forward(self.vision)
+
+        for i, val in enumerate(self.decision):
+            if val > max_val:
+                max_val = val
+                max_index = i
+
+        if max_val < 0.7:
+            self.ducking(False)
+            return
+
+        if max_index == 0:
+            self.jump(False)
+        elif max_index == 1:
+            self.jump(True)
+        elif max_index == 2:
+            self.ducking(True)
+
+    def clone(self) -> Player:
+        cloned = Player()
+        cloned.brain = self.brain.clone()
+        cloned.fitness = self.fitness
+        cloned.brain.generate_network()
+        cloned.gen = self.gen
+        cloned.best_score = self.score
+        return cloned
+
+    def clone_for_replay(self) -> Player:
+        cloned = Player()
+        cloned.brain = self.brain.clone()
+        cloned.fitness = self.fitness
+        cloned.brain.generate_network()
+        cloned.gen = self.gen
+        cloned.best_score = self.score
+        cloned.replay = True
+        if self.replay:
+            cloned.local_obstacle_history = self.local_obstacle_history.copy()
+            cloned.local_random_addition_history = self.local_random_addition_history.copy()
+        else:
+            cloned.local_obstacle_history = state.obstacle_history.copy()
+            cloned.local_random_addition_history = state.random_addition_history.copy()
+        return cloned
+
+    def calculate_fitness(self) -> None:
+        self.fitness = float(self.score * self.score)
+
+    def crossover(self, parent2: Player) -> Player:
+        child = Player()
+        child.brain = self.brain.crossover(parent2.brain)
+        child.brain.generate_network()
+        return child
+
+    def update_local_obstacles(self, surface: Any = None) -> None:
+        self.local_obstacle_timer += 1
+        self.local_speed += 0.002
+        if self.local_obstacle_timer > state.minimum_time_between_obstacles + self.local_random_addition:
+            self.add_local_obstacle()
+        state.ground_counter += 1
+        if state.ground_counter > 10:
+            state.ground_counter = 0
+            state.grounds.append(Ground())
+
+        self.move_local_obstacles()
+        if surface is not None:
+            self.show_local_obstacles(surface)
+
+    def move_local_obstacles(self) -> None:
+        for obs in self.replay_obstacles:
+            obs.move(self.local_speed)
+        self.replay_obstacles = [obs for obs in self.replay_obstacles if obs.pos_x >= -100]
+
+        for bird in self.replay_birds:
+            bird.move(self.local_speed)
+        self.replay_birds = [bird for bird in self.replay_birds if bird.pos_x >= -100]
+
+        for ground in state.grounds:
+            ground.move(self.local_speed)
+        state.grounds = [ground for ground in state.grounds if ground.pos_x >= -100]
+
+    def add_local_obstacle(self) -> None:
+        if self.history_counter >= len(self.local_obstacle_history):
+            return
+        temp_int = self.local_obstacle_history[self.history_counter]
+        self.local_random_addition = self.local_random_addition_history[self.history_counter]
+        self.history_counter += 1
+        if temp_int < 3:
+            self.replay_birds.append(Bird(temp_int))
+        else:
+            self.replay_obstacles.append(Obstacle(temp_int - 3))
+        self.local_obstacle_timer = 0
+
+    def show_local_obstacles(self, surface: Any) -> None:
+        for ground in state.grounds:
+            ground.show(surface)
+        for obs in self.replay_obstacles:
+            obs.show(surface)
+        for bird in self.replay_birds:
+            bird.show(surface)
+
+=== dino_py/population.py ===
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from . import state
+from .connection_history import ConnectionHistory
+from .player import Player
+from .species import Species
+
+
+class Population:
+    def __init__(self, size: int) -> None:
+        self.pop: list[Player] = []
+        self.best_player: Player | None = None
+        self.best_score: int = 0
+        self.gen: int = 0
+        self.innovation_history: list[ConnectionHistory] = []
+        self.gen_players: list[Player] = []
+        self.species: list[Species] = []
+
+        self.mass_extinction_event: bool = False
+        self.new_stage: bool = False
+        self.population_life: int = 0
+
+        for i in range(size):
+            self.pop.append(Player())
+            self.pop[i].brain.generate_network()
+            self.pop[i].brain.mutate(self.innovation_history)
+
+    def update_alive(self, surface: Any = None) -> None:
+        """Update and optionally draw all alive players."""
+        self.population_life += 1
+        for player in self.pop:
+            if not player.dead:
+                player.look()
+                player.think()
+                player.update()
+                if not state.show_nothing and surface is not None:
+                    player.show(surface)
+
+    def done(self) -> bool:
+        """Return True if all players are dead."""
+        return all(player.dead for player in self.pop)
+
+    def set_best_player(self) -> None:
+        """Update global best player and generation history."""
+        if not self.species or not self.species[0].players:
+            return
+        temp_best = self.species[0].players[0]
+        temp_best.gen = self.gen
+
+        if temp_best.score > self.best_score:
+            self.gen_players.append(temp_best.clone_for_replay())
+            print("old best:", self.best_score)
+            print("new best:", temp_best.score)
+            self.best_score = temp_best.score
+            self.best_player = temp_best.clone_for_replay()
+
+    def natural_selection(self) -> None:
+        """Separate into species, cull, reproduce, and advance generation."""
+        self.speciate()
+        self.calculate_fitness()
+        self.sort_species()
+        if self.mass_extinction_event:
+            self.mass_extinction()
+            self.mass_extinction_event = False
+        self.cull_species()
+        self.set_best_player()
+        self.kill_stale_species()
+        self.kill_bad_species()
+
+        print(
+            "generation",
+            self.gen,
+            "Number of mutations",
+            len(self.innovation_history),
+            f"species: {len(self.species)}",
+            "<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+        )
+
+        average_sum = self.get_avg_fitness_sum()
+        children: list[Player] = []
+        print("Species:")
+        for sp in self.species:
+            print("best unadjusted fitness:", sp.best_fitness)
+            parts = [
+                f"player {i} fitness: {p.fitness} score {p.score}"
+                for i, p in enumerate(sp.players)
+            ]
+            print(" ".join(parts))
+            assert sp.champ is not None
+            children.append(sp.champ.clone())
+
+            if average_sum == 0.0:
+                no_of_children = 0
+            else:
+                no_of_children = math.floor(sp.average_fitness / average_sum * len(self.pop)) - 1
+            for _ in range(no_of_children):
+                children.append(sp.give_me_baby(self.innovation_history))
+
+        while len(children) < len(self.pop):
+            children.append(self.species[0].give_me_baby(self.innovation_history))
+
+        self.pop.clear()
+        self.pop = children.copy()
+        self.gen += 1
+        for player in self.pop:
+            player.brain.generate_network()
+
+        self.population_life = 0
+
+    def speciate(self) -> None:
+        """Separate population into species based on compatibility with previous leaders."""
+        for sp in self.species:
+            sp.players.clear()
+
+        for player in self.pop:
+            species_found = False
+            for sp in self.species:
+                if sp.same_species(player.brain):
+                    sp.add_to_species(player)
+                    species_found = True
+                    break
+            if not species_found:
+                self.species.append(Species(player))
+
+    def calculate_fitness(self) -> None:
+        """Calculate fitness of players (starts at index 1 to match original Population.pde)."""
+        for i in range(1, len(self.pop)):
+            self.pop[i].calculate_fitness()
+
+    def sort_species(self) -> None:
+        """Sort players within each species and species by bestFitness descending."""
+        for sp in self.species:
+            sp.sort_species()
+
+        temp: list[Species] = []
+        while self.species:
+            max_fit = 0.0
+            max_index = 0
+            for j, sp in enumerate(self.species):
+                if sp.best_fitness > max_fit:
+                    max_fit = sp.best_fitness
+                    max_index = j
+            temp.append(self.species.pop(max_index))
+        self.species = temp.copy()
+
+    def kill_stale_species(self) -> None:
+        """Remove species that haven't improved in 15 generations (keep top 2)."""
+        i = 2
+        while i < len(self.species):
+            if self.species[i].staleness >= 15:
+                self.species.pop(i)
+            else:
+                i += 1
+
+    def kill_bad_species(self) -> None:
+        """Kill species allocated fewer than 1 child (keep top 1)."""
+        average_sum = self.get_avg_fitness_sum()
+        if average_sum == 0.0:
+            # Matches Java float 0/0 = NaN where (NaN < 1) is false
+            return
+
+        i = 1
+        while i < len(self.species):
+            if self.species[i].average_fitness / average_sum * len(self.pop) < 1:
+                self.species.pop(i)
+            else:
+                i += 1
+
+    def get_avg_fitness_sum(self) -> float:
+        return sum(sp.average_fitness for sp in self.species)
+
+    def cull_species(self) -> None:
+        for sp in self.species:
+            sp.cull()
+            sp.fitness_sharing()
+            sp.set_average()
+
+    def mass_extinction(self) -> None:
+        i = 5
+        while i < len(self.species):
+            self.species.pop(i)
+
+=== dino_py/species.py ===
+from __future__ import annotations
+
+import random
+from typing import TYPE_CHECKING
+
+from .connection_history import ConnectionHistory
+from .genome import Genome
+
+if TYPE_CHECKING:
+    from .player import Player
+
+
+class Species:
+    def __init__(self, p: Player | None = None) -> None:
+        self.players: list[Player] = []
+        self.best_fitness: float = 0.0
+        self.champ: Player | None = None
+        self.average_fitness: float = 0.0
+        self.staleness: int = 0  # generations without improvement
+        self.rep: Genome | None = None
+
+        # coefficients for testing compatibility
+        self.excess_coeff: float = 1.0
+        self.weight_diff_coeff: float = 0.5
+        self.compatibility_threshold: float = 3.0
+
+        # Mirrors overloaded constructor Species(Player p)
+        if p is not None:
+            self.players.append(p)
+            self.best_fitness = p.fitness
+            self.rep = p.brain.clone()
+            self.champ = p.clone_for_replay()
+
+    def same_species(self, g: Genome) -> bool:
+        """Return whether the parameter genome belongs to this species."""
+        assert self.rep is not None
+        excess_and_disjoint = self.get_excess_disjoint(g, self.rep)
+        average_weight_diff = self.average_weight_diff(g, self.rep)
+
+        large_genome_normaliser = float(len(g.genes) - 20)
+        if large_genome_normaliser < 1.0:
+            large_genome_normaliser = 1.0
+
+        compatibility = (
+            self.excess_coeff * excess_and_disjoint / large_genome_normaliser
+        ) + (self.weight_diff_coeff * average_weight_diff)
+        return self.compatibility_threshold > compatibility
+
+    def add_to_species(self, p: Player) -> None:
+        """Add a player to this species."""
+        self.players.append(p)
+
+    def get_excess_disjoint(self, brain1: Genome, brain2: Genome) -> float:
+        """Return the number of excess and disjoint genes between 2 genomes."""
+        matching = 0.0
+        for g1 in brain1.genes:
+            for g2 in brain2.genes:
+                if g1.innovation_no == g2.innovation_no:
+                    matching += 1.0
+                    break
+        return float(len(brain1.genes) + len(brain2.genes) - 2.0 * matching)
+
+    def average_weight_diff(self, brain1: Genome, brain2: Genome) -> float:
+        """Return average weight difference between matching genes."""
+        if len(brain1.genes) == 0 or len(brain2.genes) == 0:
+            return 0.0
+
+        matching = 0.0
+        total_diff = 0.0
+        for g1 in brain1.genes:
+            for g2 in brain2.genes:
+                if g1.innovation_no == g2.innovation_no:
+                    matching += 1.0
+                    total_diff += abs(g1.weight - g2.weight)
+                    break
+
+        if matching == 0.0:  # avoid division by 0
+            return 100.0
+        return total_diff / matching
+
+    def sort_species(self) -> None:
+        """Sort players in this species by fitness descending (selection sort)."""
+        temp: list[Player] = []
+
+        while self.players:
+            max_fit = 0.0
+            max_index = 0
+            for j, player in enumerate(self.players):
+                if player.fitness > max_fit:
+                    max_fit = player.fitness
+                    max_index = j
+            temp.append(self.players.pop(max_index))
+
+        self.players = temp.copy()
+        if len(self.players) == 0:
+            self.staleness = 200
+            return
+
+        if self.players[0].fitness > self.best_fitness:
+            self.staleness = 0
+            self.best_fitness = self.players[0].fitness
+            self.rep = self.players[0].brain.clone()
+            self.champ = self.players[0].clone_for_replay()
+        else:
+            self.staleness += 1
+
+    def set_average(self) -> None:
+        """Compute average fitness of players in this species."""
+        if not self.players:
+            self.average_fitness = 0.0
+            return
+        self.average_fitness = sum(p.fitness for p in self.players) / len(self.players)
+
+    def give_me_baby(self, innovation_history: list[ConnectionHistory]) -> Player:
+        """Produce a mutated offspring from this species."""
+        if random.random() < 0.25:
+            baby = self.select_player().clone()
+        else:
+            parent1 = self.select_player()
+            parent2 = self.select_player()
+            if parent1.fitness < parent2.fitness:
+                baby = parent2.crossover(parent1)
+            else:
+                baby = parent1.crossover(parent2)
+
+        baby.brain.mutate(innovation_history)
+        return baby
+
+    def select_player(self) -> Player:
+        """Select a player based on fitness-proportionate roulette wheel."""
+        fitness_sum = sum(p.fitness for p in self.players)
+        rand = random.uniform(0.0, fitness_sum)
+        running_sum = 0.0
+
+        for player in self.players:
+            running_sum += player.fitness
+            if running_sum > rand:
+                return player
+
+        return self.players[0]
+
+    def cull(self) -> None:
+        """Kill off the bottom half of the species."""
+        if len(self.players) > 2:
+            del self.players[len(self.players) // 2 :]
+
+    def fitness_sharing(self) -> None:
+        """Divide each player's fitness by the species size."""
+        count = len(self.players)
+        if count == 0:
+            return
+        for player in self.players:
+            player.fitness /= count
+
+=== dino_py/state.py ===
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .bird import Bird
+    from .ground import Ground
+    from .obstacle import Obstacle
+    from .player import Player
+    from .population import Population
+
+# Paths resolved relative to the project root (parent of dino_py/).
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = PROJECT_ROOT / "data"
+
+# Global NEAT state (mirrors globals in DinoGame.pde).
+next_connection_no: int = 1000
+pop: Population | None = None
+frame_speed: int = 60
+
+show_best_each_gen: bool = False
+up_to_gen: int = 0
+gen_player_temp: Player | None = None
+
+show_nothing: bool = False
+
+# Screen dimensions (normal window by default).
+width: int = 1400
+height: int = 720
+
+# World & physics globals.
+obstacles: list[Obstacle] = []
+birds: list[Bird] = []
+grounds: list[Ground] = []
+
+obstacle_timer: int = 0
+minimum_time_between_obstacles: int = 60
+random_addition: int = 0
+ground_counter: int = 0
+speed: float = 10.0
+
+ground_height: int = 250
+player_xpos: int = 150
+
+obstacle_history: list[int] = []
+random_addition_history: list[int] = []
+
+# Loaded pygame surfaces (populated by main.load_sprites()).
+dino_run1: Any = None
+dino_run2: Any = None
+dino_jump: Any = None
+dino_duck: Any = None
+dino_duck1: Any = None
+small_cactus: Any = None
+big_cactus: Any = None
+many_small_cactus: Any = None
+bird: Any = None
+bird1: Any = None
+
+=== dino_py/test_neat_headless.py ===
+"""Headless verification for Stage 1 (NEAT core) without opening any window."""
+
+from __future__ import annotations
+
+import random
+import sys
+from pathlib import Path
+
+# Allow running both as `python dino_py/test_neat_headless.py` and `python -m dino_py.test_neat_headless`
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from dino_py import state
+from dino_py.connection_history import ConnectionHistory
+from dino_py.genome import Genome
+from dino_py.species import Species
+
+
+def main() -> None:
+    random.seed(42)
+    state.next_connection_no = 1000
+
+    pop_size = 500
+    innovation_history: list[ConnectionHistory] = []
+    genomes: list[Genome] = []
+
+    for _ in range(pop_size):
+        g = Genome(7, 3)
+        g.generate_network()
+        g.mutate(innovation_history)
+        g.generate_network()
+        genomes.append(g)
+
+    assert len(genomes) == pop_size
+    assert len(innovation_history) > 0
+
+    # Verify one feedforward step on every genome
+    sample_inputs = [0.1, 80.0, 40.0, 0.0, 10.0, 0.0, 0.0]
+    outputs_list = []
+    for g in genomes:
+        outs = g.feed_forward(sample_inputs)
+        assert len(outs) == 3, f"Expected 3 outputs, got {len(outs)}"
+        assert all(0.0 <= v <= 1.0 for v in outs), f"Sigmoid output out of [0,1]: {outs}"
+        assert all(n.input_sum == 0.0 for n in g.nodes), "input_sum was not reset"
+        outputs_list.append(outs)
+
+    # Verify add_node, clone, crossover, and Species compatibility math
+    g0 = genomes[0]
+    g0.add_node(innovation_history)
+    g0.generate_network()
+    outs_after_node = g0.feed_forward(sample_inputs)
+    assert len(outs_after_node) == 3
+    assert g0.layers >= 3
+
+    g0_clone = g0.clone()
+    g0_clone.generate_network()
+    assert g0_clone.feed_forward(sample_inputs) == outs_after_node
+    assert g0_clone.nodes is not g0.nodes
+    assert all(
+        c1 is not c2 for c1, c2 in zip(g0.genes, g0_clone.genes)
+    )
+
+    child = g0.crossover(genomes[1])
+    child.generate_network()
+    child_outs = child.feed_forward(sample_inputs)
+    assert len(child_outs) == 3
+
+    # Minimal Species check using rep directly
+    sp = Species()
+    sp.rep = g0.clone()
+    assert sp.same_species(g0_clone) is True
+    assert sp.average_weight_diff(g0, g0_clone) == 0.0
+    assert sp.get_excess_disjoint(g0, g0_clone) == 0.0
+
+    # Verify sigmoid overflow guard matches Java float behavior
+    assert g0.nodes[0].sigmoid(-10000.0) == 0.0
+    assert g0.nodes[0].sigmoid(10000.0) == 1.0
+
+    # Check pygame was NOT imported during Stage 1
+    assert "pygame" not in sys.modules
+
+    print(
+        f"Stage 1 PASS: pop={pop_size}, innovations={len(innovation_history)}, "
+        f"next_connection_no={state.next_connection_no}, "
+        f"sample_out[0]={[round(v, 4) for v in outputs_list[0]]}, "
+        f"g0_layers={g0.layers}, child_genes={len(child.genes)}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+
